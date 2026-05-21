@@ -1,0 +1,899 @@
+From 639909c83c2eafe992bc63d5cc8da8c7dde54156 Mon Sep 17 00:00:00 2001
+From: "Claude (Anthropic)" <claude@anthropic.com>
+Date: Thu, 21 May 2026 06:24:03 +0000
+Subject: [PATCH] Consolidate deploys to Docker, fix URL routing, remove broken
+ paths
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Previously this repo defined four deploy targets (Docker Compose,
+Vercel, Netlify, Render). Only Docker was actually wired up end-to-end;
+the others contained latent conflicts that would silently split state
+the moment anyone tried to use them — separate JWT secrets, separate
+Postgres instances, mismatched env-var names for the backend address.
+
+Picking Docker as the single source of truth because:
+  - it serves the live spectrapro.ai today (via Cloudflare Tunnel)
+  - it is the only deploy with full-stack coverage (the others were
+    frontend-only or split-stack)
+  - it has CI validation (.github/workflows/docker-image.yml)
+
+Removed:
+  - render.yaml  (provisioned a parallel Postgres + auto-gen JWT_SECRET)
+  - netlify.toml + netlify/edge-functions/api-proxy.ts
+    (edge proxy used BACKEND_ORIGIN env never set anywhere else)
+  - platform/frontend/vercel.json  (stub, no env, no proxy)
+  - NETLIFY_DEPLOYMENT.md, RENDER_DEPLOYMENT.md
+
+Frontend:
+  - next.config.js: drop the `process.env.NETLIFY ? undefined`
+    branch from `output` — the Docker frontend image needs
+    standalone unconditionally
+  - package.json: drop `build:netlify` script
+
+Backend (platform/backend/src/index.ts):
+  - drop SPECTRAPRO_VERCEL_RE / SPECTRAPRO_NETLIFY_RE CORS regexes
+    and their allow branches. This also tightens security: any
+    *.netlify.app or *.vercel.app matching those patterns could
+    previously make credentialed requests to the API.
+
+URL / routing fixes:
+  - cloudflared/config.yml: api.spectrapro.ai was half-broken
+    (forwarded subdomain to backend with paths preserved, but
+    backend mounts routes under /api/* — so /auth/login 404'd
+    while /api/auth/login redundantly worked). Removed the
+    subdomain. Tunnel ingress collapsed from 11 entries across
+    3 hosts to 3 entries that just hand all apex+www traffic to
+    Caddy, making Caddy the single place routing logic lives.
+  - Caddyfile: added 301 redirect www.spectrapro.ai → apex.
+    Cookies are host-scoped; split traffic between www and apex
+    would silently break auth sessions.
+  - local-host.sh: fixed scrambled `&& \\` chain in DNS-routing
+    block (a bad merge had cross-wired the www and api success/
+    failure messages); dropped the dead api.spectrapro.ai DNS
+    route to match the new tunnel config.
+
+Docs:
+  - PLATFORM_OVERVIEW.md: corrected FAQ that pointed people at
+    Vercel/Railway — now points at ./deploy.sh
+  - Added DEPLOY_NOW.md: one-page deploy guide
+  - Added URLS.md: single source of truth for every public URL
+    and every backend /api/* mount, with CORS rules and DNS
+    records required
+
+Sanity checks before committing:
+  - caddy validate --config Caddyfile → Valid configuration
+  - yaml.safe_load(cloudflared/config.yml) → 3 ingress entries
+  - bash -n local-host.sh → ok
+  - grep sweep: zero remaining references to netlify.toml,
+    render.yaml, platform/frontend/vercel.json, build:netlify,
+    SPECTRAPRO_VERCEL_RE, SPECTRAPRO_NETLIFY_RE,
+    or api.spectrapro.ai
+---
+ Caddyfile                           |  14 ++-
+ DEPLOY_NOW.md                       | 150 ++++++++++++++++++++++++++
+ NETLIFY_DEPLOYMENT.md               |  49 ---------
+ PLATFORM_OVERVIEW.md                |   2 +-
+ RENDER_DEPLOYMENT.md                |  33 ------
+ URLS.md                             | 162 ++++++++++++++++++++++++++++
+ cloudflared/config.yml              |  46 ++------
+ local-host.sh                       |   8 --
+ netlify.toml                        |  19 ----
+ netlify/edge-functions/api-proxy.ts |  62 -----------
+ platform/backend/src/index.ts       |   4 -
+ platform/frontend/next.config.js    |   2 +-
+ platform/frontend/package.json      |   1 -
+ platform/frontend/vercel.json       |   3 -
+ render.yaml                         |  93 ----------------
+ 15 files changed, 334 insertions(+), 314 deletions(-)
+ create mode 100644 DEPLOY_NOW.md
+ delete mode 100644 NETLIFY_DEPLOYMENT.md
+ delete mode 100644 RENDER_DEPLOYMENT.md
+ create mode 100644 URLS.md
+ delete mode 100644 netlify.toml
+ delete mode 100644 netlify/edge-functions/api-proxy.ts
+ delete mode 100644 platform/frontend/vercel.json
+ delete mode 100644 render.yaml
+
+diff --git a/Caddyfile b/Caddyfile
+index ce7f935..898fd0c 100644
+--- a/Caddyfile
++++ b/Caddyfile
+@@ -1,9 +1,17 @@
+ # ── Spectra Platform — Caddy Reverse Proxy ──────────────────────────
+-# HTTP-only config for local network deployment.
+-# No TLS — private IPs can't get Let's Encrypt certificates.
++# HTTP-only inside Docker; Cloudflare Tunnel terminates TLS at the edge.
++# All public traffic from cloudflared hits this one port.
+ # ─────────────────────────────────────────────────────────────────────
+ 
+ :80 {
++	# Canonicalize www → apex. Cookies are scoped per-host, so split
++	# traffic between apex and www would silently break auth sessions.
++	# Must come first — handle blocks are mutually exclusive.
++	@www host www.spectrapro.ai
++	handle @www {
++		redir https://spectrapro.ai{uri} permanent
++	}
++
+ 	# ── API & WebSocket ─────────────────────────────────────────────
+ 	handle /api/* {
+ 		reverse_proxy backend:5001
+@@ -17,7 +25,7 @@
+ 		reverse_proxy backend:5001
+ 	}
+ 
+-	# ── Scanner API ────────────────────────────────────────────────
++	# ── Scanner API (internal only — not exposed via Cloudflare Tunnel) ──
+ 	handle /scanner/* {
+ 		uri strip_prefix /scanner
+ 		reverse_proxy scanner:5000
+diff --git a/DEPLOY_NOW.md b/DEPLOY_NOW.md
+new file mode 100644
+index 0000000..e1f7afc
+--- /dev/null
++++ b/DEPLOY_NOW.md
+@@ -0,0 +1,150 @@
++# SpectraPRO — Deploy Now
++
++This bundle is **ready to deploy**. `.env` already contains freshly-generated
++`POSTGRES_PASSWORD` and `JWT_SECRET`. Treat this archive as a secret.
++
++---
++
++## On your server (one-time)
++
++Install Docker + Compose v2 if you haven't already:
++
++```bash
++curl -fsSL https://get.docker.com | sh
++sudo usermod -aG docker $USER && newgrp docker
++```
++
++---
++
++## Deploy (one command)
++
++Upload the bundle, then:
++
++```bash
++unzip SpectraPRO-deploy-bundle.zip
++cd SpectraPro-main
++./deploy.sh
++```
++
++That script does:
++
++1. Verifies Docker + Compose
++2. Confirms `.env` doesn't contain placeholder secrets
++3. `docker compose build` (backend, frontend, postgres, caddy)
++4. `docker compose up -d`
++5. `prisma migrate deploy` inside the backend container
++
++When it finishes, the platform is live on **port 80** of the host.
++
++---
++
++## Pick how the world reaches it
++
++You have three working setups in this repo. Pick one.
++
++### A) Cloudflare Tunnel (matches what `cloudflared/config.yml` already targets)
++
++This is what `spectrapro.ai` resolves through today. After `./deploy.sh`:
++
++```bash
++# Edit tunnel ID in cloudflared/config.yml (or skip if already correct)
++# Then start the tunnel — pick whichever you use:
++cloudflared tunnel run <tunnel-name>           # CLI install
++# or
++docker run -d --name cloudflared --network spectrapro-main_spectra \
++  -v $(pwd)/cloudflared:/etc/cloudflared \
++  cloudflare/cloudflared:latest tunnel run
++```
++
++Cloudflare terminates TLS; Caddy stays HTTP-only on `:80` inside Docker.
++This is why `Caddyfile` is HTTP-only — that's correct, not a bug.
++
++### B) Direct public IP with Let's Encrypt
++
++If the box has a public IP and DNS A records for `spectrapro.ai` →  it:
++
++```bash
++# Replace :80 { ... } in Caddyfile with:
++#   spectrapro.ai, www.spectrapro.ai { ... }
++# Then expose :443 in docker-compose.yml and add:
++#   - "443:443"
++docker compose up -d caddy
++```
++
++Caddy will auto-fetch certs on first start.
++
++### C) Local network only (LAN test)
++
++Hit `http://<server-ip>` from any machine on the LAN. Nothing else to do.
++Update `.env` if you want browser-side URLs to match:
++
++```
++FRONTEND_URL=http://<server-ip>
++NEXT_PUBLIC_APP_URL=http://<server-ip>
++```
++
++…then `docker compose up -d --build frontend` to bake the new build-time URL in.
++
++---
++
++## Verify
++
++```bash
++docker compose ps          # all services "running (healthy)"
++docker compose logs -f     # tail everything
++curl http://localhost/health   # → backend health JSON
++```
++
++---
++
++## Day-2
++
++```bash
++# Update code, rebuild only what changed
++git pull
++docker compose up -d --build
++
++# Force a clean rebuild after dependency changes
++FULL_REBUILD=1 ./deploy.sh
++
++# Seed the DB (optional, dev fixtures)
++docker compose exec backend npx prisma db seed
++
++# Logs
++docker compose logs -f backend
++docker compose logs -f frontend
++
++# Backups
++./scripts/backup.sh        # already in this repo
++```
++
++---
++
++## Optional: AI analysis (Ollama)
++
++```bash
++docker compose --profile ai up -d ollama
++docker exec -it spectrapro-main-ollama-1 \
++  ollama pull llama3.1:8b-instruct-q4_K_M
++
++# Then in .env:
++#   OLLAMA_API_URL=http://ollama:11434
++#   OLLAMA_MODEL=llama3.1:8b-instruct-q4_K_M
++#   AI_ANALYSIS_ENABLED=true
++docker compose up -d backend
++```
++
++---
++
++## Secrets in this bundle
++
++- `POSTGRES_PASSWORD`: 32-byte base64, generated 2026-05-21 UTC
++- `JWT_SECRET`: 48-byte base64, generated 2026-05-21 UTC
++
++Rotate them anytime by editing `.env` and running:
++
++```bash
++docker compose up -d --force-recreate backend postgres
++```
++
++(Rotating `JWT_SECRET` invalidates all active sessions — users sign in again.)
+diff --git a/NETLIFY_DEPLOYMENT.md b/NETLIFY_DEPLOYMENT.md
+deleted file mode 100644
+index 830924f..0000000
+--- a/NETLIFY_DEPLOYMENT.md
++++ /dev/null
+@@ -1,49 +0,0 @@
+-# Netlify Deployment
+-
+-This repo can be deployed to Netlify as a frontend-only Next.js app.
+-
+-## Scope
+-
+-Netlify is a fit for [`platform/frontend`](./platform/frontend), not for the full SpectraPro stack in this repository. The backend still requires a separate host because it uses:
+-
+-- Express
+-- PostgreSQL via Prisma
+-- WebSockets
+-- long-running scan orchestration
+-- filesystem-backed generated artifacts
+-
+-## Repo configuration
+-
+-This repository now includes a root [`netlify.toml`](./netlify.toml) that tells Netlify to build from `platform/frontend`.
+-
+-## Required environment variable
+-
+-Set this in Netlify under Site configuration > Environment variables:
+-
+-- `NEXT_PUBLIC_API_URL`
+-  Example: `https://your-backend.example.com`
+-
+-Do not commit the backend URL or any secrets into the repository unless you intend them to be public.
+-
+-## Create the site
+-
+-1. Connect the Git repository in Netlify.
+-2. Use the repository root as the project source.
+-3. Netlify should read [`netlify.toml`](./netlify.toml) and use:
+-   - Base directory: `platform/frontend`
+-   - Build command: `npm run build`
+-4. Add `NEXT_PUBLIC_API_URL` in the Netlify UI before the first production deploy.
+-5. Deploy.
+-
+-## Important behavior
+-
+-- If `NEXT_PUBLIC_API_URL` is blank on Netlify, the frontend will use relative `/api` requests, which only works when a backend is reverse-proxied on the same origin. Netlify does not provide that for this repo by default.
+-- The current Render-only internal rewrite logic in [`platform/frontend/next.config.js`](./platform/frontend/next.config.js) only activates when `BACKEND_INTERNAL_HOSTPORT` is set, so it does not interfere with Netlify.
+-
+-## Validation checklist
+-
+-1. Open the Netlify site.
+-2. Open the browser network tab and confirm API requests go to your backend URL.
+-3. Log in.
+-4. Load the dashboard.
+-5. Verify WebSocket-dependent features against your backend host, since Netlify is only serving the frontend.
+diff --git a/PLATFORM_OVERVIEW.md b/PLATFORM_OVERVIEW.md
+index 4447869..3aa3af6 100644
+--- a/PLATFORM_OVERVIEW.md
++++ b/PLATFORM_OVERVIEW.md
+@@ -314,7 +314,7 @@ A: Yes! The CLI can upload results to the Platform API.
+ A: The backend is production-ready. The frontend needs dashboard and management pages completed.
+ 
+ **Q: How do I deploy the Platform?**
+-A: Use Docker (coming soon) or deploy to any Node.js hosting (Vercel, Railway, AWS, etc.)
++A: Deploy via Docker (`./deploy.sh`). The full stack — Postgres, backend, frontend, Caddy — comes up with one command and is what runs in production behind Cloudflare Tunnel.
+ 
+ **Q: What database do I need?**
+ A: CLI uses SQLite (included). Platform needs PostgreSQL 15+.
+diff --git a/RENDER_DEPLOYMENT.md b/RENDER_DEPLOYMENT.md
+deleted file mode 100644
+index 0fb8b71..0000000
+--- a/RENDER_DEPLOYMENT.md
++++ /dev/null
+@@ -1,33 +0,0 @@
+-# Render Deployment
+-
+-This repo now includes a Render Blueprint at [`render.yaml`](./render.yaml).
+-
+-## What it creates
+-
+-- `spectrapro-frontend` as a Node web service from `platform/frontend`
+-- `spectrapro-backend` as a Docker web service from `platform/backend`
+-- `spectrapro-postgres` as a managed PostgreSQL database
+-
+-## Before you deploy
+-
+-1. Commit and push `render.yaml` to the GitHub repo connected to Render.
+-2. In Render, create a new Blueprint from this repository.
+-3. When Render prompts for values, set:
+-   - `FRONTEND_URL` to your frontend public URL, for example `https://spectrapro-frontend.onrender.com`
+-4. If your actual Render service names differ, use the URLs Render assigns instead of the examples above.
+-
+-## Important behavior
+-
+-- The backend now runs `prisma migrate deploy` before starting, so schema migrations are applied on deploy.
+-- The frontend proxies `/api`, `/screenshots`, and `/health` to the backend over Render internal networking, so it does not require a public backend URL.
+-- Exposure screenshots are served by the backend from `/screenshots/exposure/...`, and the frontend resolves those URLs against the API origin.
+-- Reports, uploaded templates, and screenshots are written to container storage paths. On Render free instances that storage is ephemeral, so those generated files do not survive a full instance replacement unless you add persistent storage on a paid plan.
+-- AI-related environment variables are declared but optional. Leave them blank unless you are wiring an Ollama service yourself.
+-
+-## Recommended post-deploy checks
+-
+-1. Open the frontend service URL.
+-2. Open `/health` on the frontend service URL and confirm the backend health endpoint is reachable through the proxy.
+-3. Register or log in through the frontend.
+-4. Run a scan and verify live API traffic works.
+-5. Open the Exposure page and confirm screenshot modals load through the proxied backend route.
+diff --git a/URLS.md b/URLS.md
+new file mode 100644
+index 0000000..2d9c749
+--- /dev/null
++++ b/URLS.md
+@@ -0,0 +1,162 @@
++# SpectraPRO — URL & Endpoint Reference
++
++Single source of truth for every public-facing URL after `./deploy.sh` runs.
++Generated 2026-05-21 to match this bundle's `Caddyfile`, `cloudflared/config.yml`,
++`.env`, and `platform/backend/src/index.ts` CORS rules.
++
++---
++
++## Traffic flow
++
++```
++Browser ─HTTPS─▶ Cloudflare edge (TLS termination)
++              │
++              ▼
++        Cloudflare Tunnel (cloudflared)
++              │ http://caddy:80
++              ▼
++        Caddy (in Docker)
++              ├─ /api/*       ─▶ backend:5001
++              ├─ /ws          ─▶ backend:5001
++              ├─ /health      ─▶ backend:5001
++              ├─ /scanner/*   ─▶ scanner:5000   (LAN-only — not in tunnel)
++              └─ everything else ─▶ frontend:3000
++```
++
++`www.spectrapro.ai` → 301 → `spectrapro.ai` at the Caddy layer.
++
++---
++
++## Public URLs
++
++| URL | Serves | Behind |
++|---|---|---|
++| `https://spectrapro.ai/` | Frontend (Next.js app shell) | Caddy → `frontend:3000` |
++| `https://spectrapro.ai/api/*` | Backend REST API | Caddy → `backend:5001` |
++| `https://spectrapro.ai/ws` | WebSocket (scan progress, live events) | Caddy → `backend:5001` |
++| `https://spectrapro.ai/health` | Liveness probe (returns JSON) | Caddy → `backend:5001` |
++| `https://spectrapro.ai/screenshots/exposure/*` | Exposure-module screenshot CDN | Frontend static dir (mounted into backend) |
++| `https://www.spectrapro.ai/...` | 301 → apex (any path/query preserved) | Caddy |
++
++**Removed in this revision:** `https://api.spectrapro.ai/*` — was inconsistent
++(half the paths 404'd because backend mounts under `/api/`, not at root). Use
++the canonical `https://spectrapro.ai/api/*` instead.
++
++---
++
++## Backend API — all mounted routes
++
++Base path: `https://spectrapro.ai/api`
++
++| Mount | Purpose |
++|---|---|
++| `/api/auth` | Login, logout, session refresh |
++| `/api/users` | User CRUD, role management |
++| `/api/assets` | Target/asset inventory |
++| `/api/scans` | Nuclei scans, ingest from CLI |
++| `/api/scheduled-scans` | Cron-driven scan schedules |
++| `/api/vulnerabilities` | Findings DB |
++| `/api/dashboard` | Aggregate stats for landing UI |
++| `/api/executive` | Exec-level summaries |
++| `/api/reports` | PDF/HTML report generation |
++| `/api/templates` | Custom Nuclei templates |
++| `/api/audit` | Audit log access |
++| `/api/integrations` | External integration configs |
++| `/api/graph` | Asset/vuln relationship graph |
++| `/api/console` | In-app terminal/console |
++| `/api/exposure` | External-attack-surface module |
++| `/api/discovery-scan` | Subdomain + port discovery |
++| `/api/recon` | Recon engine (Sublist3r, Feroxbuster, Nmap) |
++| `/api/exploitation` | Exploitation-phase orchestration |
++| `/api/attack-chains` | Multi-step attack-chain modeling |
++| `/api/impact` | Business-impact scoring |
++| `/api/kill-switch` | Emergency-stop for running scans |
++| `/api/source-scanner` | Source-code scan integration |
++| `/api/ai-ledger` | AI-analysis audit trail |
++| `/api/roe` | Rules-of-engagement enforcement |
++| `/api/debug` | Internal debug endpoints (consider guarding) |
++
++Plus two non-`/api` routes:
++
++| Path | Purpose |
++|---|---|
++| `GET /health` | Returns `{ status: "ok", ... }` — used by Docker healthcheck and any external monitor |
++| `GET /screenshots/exposure/*` | Static file serve for exposure-module screenshots |
++
++---
++
++## DNS records required
++
++In Cloudflare DNS for `spectrapro.ai`:
++
++| Type | Name | Target | Proxy |
++|---|---|---|---|
++| CNAME | `@` | `<tunnel-id>.cfargotunnel.com` | Proxied 🟠 |
++| CNAME | `www` | `<tunnel-id>.cfargotunnel.com` | Proxied 🟠 |
++
++Get `<tunnel-id>` from `cloudflared tunnel list`. The tunnel must be in the
++same Cloudflare account that controls the DNS zone.
++
++---
++
++## Internal-only (not exposed publicly)
++
++Reachable only from inside the Docker `spectra` network or from the host that
++runs the stack:
++
++| Service | Internal address | Notes |
++|---|---|---|
++| Postgres | `postgres:5432` | Only backend talks to it. No host port mapping. |
++| Backend | `backend:5001` | Direct port not exposed; reached via Caddy. |
++| Frontend | `frontend:3000` | Direct port not exposed; reached via Caddy. |
++| Scanner | `scanner:5000` | Python API. Reachable as `/scanner/*` via Caddy on LAN, NOT routed through Cloudflare Tunnel. |
++| Ollama | `ollama:11434` | Only when started with `--profile ai`. |
++| Caddy | `caddy:80` | The only host-exposed port (`80:80`). |
++
++---
++
++## CORS allow list (backend)
++
++The backend accepts requests whose `Origin` matches **any** of:
++
++- `https://spectrapro.ai` and any subdomain (regex)
++- `https://*.trycloudflare.com` (Cloudflare quick tunnels — useful for previews)
++- `http://localhost:*` and `http://127.0.0.1:*` (dev)
++- `http://192.168.*.*`, `http://10.*.*.*`, `http://172.16-31.*.*` (LAN dev)
++- Anything listed in `FRONTEND_URL` or `CORS_ORIGINS` env vars
++
++No-origin requests (curl, server-to-server) are allowed too. Override with
++`CORS_ALLOW_ALL=true` only for ad-hoc debugging.
++
++---
++
++## Quick smoke test after deploy
++
++```bash
++# from anywhere on the internet, after cloudflared is up:
++curl -sf https://spectrapro.ai/health | jq
++# {"status":"ok",...}
++
++# www redirect works:
++curl -sI https://www.spectrapro.ai | grep -i location
++# location: https://spectrapro.ai/
++
++# API reachable:
++curl -sf https://spectrapro.ai/api/auth/health 2>/dev/null || \
++  echo "(may 404 if no health route — try /api/auth or your auth endpoint)"
++
++# WebSocket reachable (handshake only):
++curl -sf -i -N -H "Connection: Upgrade" -H "Upgrade: websocket" \
++  -H "Sec-WebSocket-Version: 13" \
++  -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
++  https://spectrapro.ai/ws 2>&1 | head -3
++# HTTP/1.1 101 Switching Protocols  (or similar)
++```
++
++From inside the host (no tunnel needed):
++
++```bash
++curl -sf http://localhost/health
++curl -sI http://localhost -H "Host: www.spectrapro.ai" | grep -i location
++docker compose ps
++```
+diff --git a/cloudflared/config.yml b/cloudflared/config.yml
+index 4eff5c2..071081a 100644
+--- a/cloudflared/config.yml
++++ b/cloudflared/config.yml
+@@ -3,52 +3,24 @@
+ #
+ # Replace TUNNEL_ID with your actual tunnel ID from:
+ #   cloudflared tunnel list
++#
++# Public hosts:
++#   spectrapro.ai     — canonical apex; serves frontend + /api/* + /ws + /health
++#   www.spectrapro.ai — same content; rely on Caddy to 301-redirect to apex
++#                       (handled in the Caddyfile, not at the tunnel)
+ # ─────────────────────────────────────────────────────────────────────
+ 
+ tunnel: TUNNEL_ID_HERE
+ credentials-file: /etc/cloudflared/credentials.json
+ 
+ ingress:
+-  # API routes → backend
+-  - hostname: api.spectrapro.ai
+-    service: http://backend:5001
+-
+-  - hostname: spectrapro.ai
+-    path: /api/*
+-    service: http://backend:5001
+-
+-  - hostname: www.spectrapro.ai
+-    path: /api/*
+-    service: http://backend:5001
+-
+-  # WebSocket → backend
+-  - hostname: api.spectrapro.ai
+-    path: /ws
+-    service: http://backend:5001
+-
+-  - hostname: spectrapro.ai
+-    path: /ws
+-    service: http://backend:5001
+-
+-  - hostname: www.spectrapro.ai
+-    path: /ws
+-    service: http://backend:5001
+-
+-  # Health check → backend
+-  - hostname: spectrapro.ai
+-    path: /health
+-    service: http://backend:5001
+-
+-  - hostname: www.spectrapro.ai
+-    path: /health
+-    service: http://backend:5001
+-
+-  # Everything else → frontend
++  # Everything on the apex + www goes to Caddy on :80, which fans out to
++  # backend (/api/*, /ws, /health) or frontend (catch-all).
+   - hostname: spectrapro.ai
+-    service: http://frontend:3000
++    service: http://caddy:80
+ 
+   - hostname: www.spectrapro.ai
+-    service: http://frontend:3000
++    service: http://caddy:80
+ 
+   # Catch-all (required by cloudflared)
+   - service: http_status:404
+diff --git a/local-host.sh b/local-host.sh
+index ee3665b..f8153c6 100755
+--- a/local-host.sh
++++ b/local-host.sh
+@@ -105,15 +105,7 @@ cloudflared tunnel route dns $TUNNEL_NAME spectrapro.ai 2>/dev/null && \
+   echo -e "  ${YELLOW}!${NC} DNS route may already exist (OK)"
+ 
+ cloudflared tunnel route dns $TUNNEL_NAME www.spectrapro.ai 2>/dev/null && \
+-
+-cloudflared tunnel route dns $TUNNEL_NAME api.spectrapro.ai 2>/dev/null && \
+-  echo -e "  ${GREEN}✓${NC} api.spectrapro.ai → tunnel" || \
+-  echo -e "  ${YELLOW}!${NC} api DNS route may already exist (OK)"
+   echo -e "  ${GREEN}✓${NC} www.spectrapro.ai → tunnel" || \
+-
+-cloudflared tunnel route dns $TUNNEL_NAME api.spectrapro.ai 2>/dev/null && \
+-  echo -e "  ${GREEN}✓${NC} api.spectrapro.ai → tunnel" || \
+-  echo -e "  ${YELLOW}!${NC} api DNS route may already exist (OK)"
+   echo -e "  ${YELLOW}!${NC} www DNS route may already exist (OK)"
+ echo ""
+ 
+diff --git a/netlify.toml b/netlify.toml
+deleted file mode 100644
+index c57f31c..0000000
+--- a/netlify.toml
++++ /dev/null
+@@ -1,19 +0,0 @@
+-[build]
+-  base = "platform/frontend"
+-  command = "npm run build:netlify"
+-  publish = ".next"
+-
+-[build.environment]
+-  NODE_VERSION = "20"
+-  # Empty: client-side bundle calls relative paths (/api/...). The edge
+-  # function in netlify/edge-functions/api-proxy.ts forwards those to the
+-  # backend (BACKEND_ORIGIN env var, set in Netlify dashboard) so the
+-  # backend address never reaches the browser.
+-  NEXT_PUBLIC_API_URL = ""
+-
+-[[plugins]]
+-  package = "@netlify/plugin-nextjs"
+-
+-# /api/*, /health, /screenshots/* are handled by the api-proxy edge function.
+-# Edge functions run before the Next.js plugin's catch-all, which is what the
+-# [[redirects]] block could not guarantee.
+diff --git a/netlify/edge-functions/api-proxy.ts b/netlify/edge-functions/api-proxy.ts
+deleted file mode 100644
+index 35485d7..0000000
+--- a/netlify/edge-functions/api-proxy.ts
++++ /dev/null
+@@ -1,62 +0,0 @@
+-import type { Config, Context } from "@netlify/edge-functions";
+-
+-// Same-origin reverse proxy: /api/*, /health, /screenshots/* on spectrapro.ai
+-// forward to BACKEND_ORIGIN (set in Netlify env vars). Runs ahead of the
+-// @netlify/plugin-nextjs handler, so it cannot be intercepted by Next.js
+-// routing. Keeps the backend address out of the client-side bundle.
+-
+-export default async function handler(request: Request, _context: Context): Promise<Response> {
+-  const backendOrigin = Netlify.env.get("BACKEND_ORIGIN");
+-  if (!backendOrigin) {
+-    return new Response(
+-      JSON.stringify({ success: false, error: { code: "PROXY_MISCONFIGURED", message: "BACKEND_ORIGIN not set" } }),
+-      { status: 502, headers: { "content-type": "application/json" } },
+-    );
+-  }
+-
+-  const incoming = new URL(request.url);
+-  const target = backendOrigin.replace(/\/$/, "") + incoming.pathname + incoming.search;
+-
+-  const headers = new Headers(request.headers);
+-  headers.set("x-forwarded-host", incoming.host);
+-  headers.set("x-forwarded-proto", incoming.protocol.replace(":", ""));
+-
+-  const init: RequestInit & { duplex?: "half" } = {
+-    method: request.method,
+-    headers,
+-    redirect: "manual",
+-  };
+-
+-  if (request.method !== "GET" && request.method !== "HEAD") {
+-    init.body = request.body;
+-    init.duplex = "half";
+-  }
+-
+-  try {
+-    const upstream = await fetch(target, init);
+-    // Strip Domain= from Set-Cookie so cookies bind to spectrapro.ai, not the
+-    // backend host the browser never sees.
+-    const responseHeaders = new Headers(upstream.headers);
+-    const setCookies = responseHeaders.getSetCookie?.() ?? [];
+-    if (setCookies.length) {
+-      responseHeaders.delete("set-cookie");
+-      for (const cookie of setCookies) {
+-        responseHeaders.append("set-cookie", cookie.replace(/;\s*Domain=[^;]+/i, ""));
+-      }
+-    }
+-    return new Response(upstream.body, {
+-      status: upstream.status,
+-      statusText: upstream.statusText,
+-      headers: responseHeaders,
+-    });
+-  } catch (err) {
+-    return new Response(
+-      JSON.stringify({ success: false, error: { code: "UPSTREAM_UNREACHABLE", message: String(err) } }),
+-      { status: 502, headers: { "content-type": "application/json" } },
+-    );
+-  }
+-}
+-
+-export const config: Config = {
+-  path: ["/api/*", "/health", "/screenshots/*"],
+-};
+diff --git a/platform/backend/src/index.ts b/platform/backend/src/index.ts
+index 4609669..31e3b11 100644
+--- a/platform/backend/src/index.ts
++++ b/platform/backend/src/index.ts
+@@ -51,8 +51,6 @@ const PORT = Number(process.env.PORT) || 5001;
+ const screenshotsDir = process.env.EXPOSURE_SCREENSHOTS_DIR;
+ const CORS_ALLOW_ALL = /^true$/i.test(process.env.CORS_ALLOW_ALL || '');
+ const PRIVATE_NET_RE = /^http:\/\/(192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$/;
+-const SPECTRAPRO_VERCEL_RE = /^https:\/\/spectrapro-frontend(?:-[a-z0-9-]+)*\.vercel\.app$/i;
+-const SPECTRAPRO_NETLIFY_RE = /^https:\/\/(?:[a-z0-9-]+--)?spectrapro(?:-ai-frontend)?\.netlify\.app$/i;
+ const SPECTRAPRO_DOMAIN_RE = /^https:\/\/([a-z0-9-]+\.)?spectrapro\.ai$/i;
+ const CLOUDFLARE_TUNNEL_RE = /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/i;
+ 
+@@ -112,8 +110,6 @@ app.use(cors({
+     if (CLOUDFLARE_TUNNEL_RE.test(origin)) return callback(null, true);
+     // Allow SpectraPro hosted frontends
+     if (SPECTRAPRO_DOMAIN_RE.test(origin)) return callback(null, true);
+-    if (SPECTRAPRO_VERCEL_RE.test(origin)) return callback(null, true);
+-    if (SPECTRAPRO_NETLIFY_RE.test(origin)) return callback(null, true);
+     if (allowedOrigins.includes(origin)) return callback(null, true);
+     return callback(new Error(`CORS blocked for origin: ${origin}`));
+   },
+diff --git a/platform/frontend/next.config.js b/platform/frontend/next.config.js
+index 451a823..38bb2de 100644
+--- a/platform/frontend/next.config.js
++++ b/platform/frontend/next.config.js
+@@ -2,7 +2,7 @@
+ const nextConfig = {
+   reactStrictMode: true,
+   swcMinify: true,
+-  output: process.env.NETLIFY ? undefined : 'standalone',
++  output: 'standalone',
+   eslint: {
+     ignoreDuringBuilds: true,
+   },
+diff --git a/platform/frontend/package.json b/platform/frontend/package.json
+index 8e40784..1752c84 100644
+--- a/platform/frontend/package.json
++++ b/platform/frontend/package.json
+@@ -10,7 +10,6 @@
+     "dev": "NODE_ENV=development next dev -p 3003",
+     "dev:clean": "rm -rf .next && NODE_ENV=development next dev -p 3003",
+     "build": "next build",
+-    "build:netlify": "next build --experimental-debug-memory-usage",
+     "start": "next start",
+     "builder:proxy": "node scripts/builder-proxy.js",
+     "lint": "next lint"
+diff --git a/platform/frontend/vercel.json b/platform/frontend/vercel.json
+deleted file mode 100644
+index f92a3f8..0000000
+--- a/platform/frontend/vercel.json
++++ /dev/null
+@@ -1,3 +0,0 @@
+-{
+-  "framework": "nextjs"
+-}
+diff --git a/render.yaml b/render.yaml
+deleted file mode 100644
+index 72a60e6..0000000
+--- a/render.yaml
++++ /dev/null
+@@ -1,93 +0,0 @@
+-services:
+-  - type: web
+-    name: spectrapro-frontend
+-    repo: https://github.com/b0bb0/SpectraPro
+-    runtime: node
+-    plan: free
+-    region: oregon
+-    branch: main
+-    autoDeploy: true
+-    buildCommand: cd platform/frontend && npm ci && npm run build
+-    startCommand: cd platform/frontend && npm start -- --hostname 0.0.0.0 --port $PORT
+-    healthCheckPath: /
+-    envVars:
+-      - key: NODE_ENV
+-        value: production
+-      - key: BACKEND_INTERNAL_HOSTPORT
+-        fromService:
+-          name: spectrapro-backend
+-          type: web
+-          property: hostport
+-      - key: NEXT_PUBLIC_API_URL
+-        value: ""
+-
+-  - type: web
+-    name: spectrapro-backend
+-    repo: https://github.com/b0bb0/SpectraPro
+-    runtime: docker
+-    plan: free
+-    region: oregon
+-    branch: main
+-    autoDeploy: true
+-    dockerContext: ./platform/backend
+-    dockerfilePath: ./platform/backend/Dockerfile
+-    healthCheckPath: /health
+-    envVars:
+-      - key: NODE_ENV
+-        value: production
+-      - key: PORT
+-        value: 10000
+-      - key: DATABASE_URL
+-        fromDatabase:
+-          name: spectrapro-postgres
+-          property: connectionString
+-      - key: JWT_SECRET
+-        generateValue: true
+-      - key: JWT_EXPIRES_IN
+-        value: 24h
+-      - key: FRONTEND_URL
+-        sync: false
+-      - key: CORS_ORIGINS
+-        value: ""
+-      - key: LOG_LEVEL
+-        value: info
+-      - key: AI_ANALYSIS_ENABLED
+-        value: "false"
+-      - key: OLLAMA_API_URL
+-        sync: false
+-      - key: OLLAMA_MODEL
+-        sync: false
+-      - key: OLLAMA_TIMEOUT
+-        value: "120000"
+-      - key: EXPOSURE_SCREENSHOTS_DIR
+-        value: /frontend/public/screenshots/exposure
+-      - key: REPORTS_DIR
+-        value: /data/reports
+-      - key: CUSTOM_TEMPLATES_DIR
+-        value: /data/custom-templates
+-      - key: THREAT_INTEL_TIMEOUT_MS
+-        value: "10000"
+-      - key: THREAT_INTEL_CACHE_TTL_MS
+-        value: "900000"
+-      - key: EXPOSURE_CHECK_TIMEOUT
+-        value: "5000"
+-      - key: EXPOSURE_MAX_CONCURRENT_CHECKS
+-        value: "10"
+-      - key: EXPOSURE_SCREENSHOT_TIMEOUT
+-        value: "10000"
+-      - key: EXPOSURE_MAX_CONCURRENT_SCREENSHOTS
+-        value: "3"
+-      - key: EXPOSURE_SCAN_TIMEOUT
+-        value: "120000"
+-      - key: EXPOSURE_MAX_SUBDOMAINS
+-        value: "500"
+-      - key: EXPOSURE_MAX_SCANS_PER_HOUR
+-        value: "5"
+-
+-databases:
+-  - name: spectrapro-postgres
+-    databaseName: spectrapro
+-    user: spectrapro
+-    plan: free
+-    postgresMajorVersion: "16"
+-    ipAllowList: []
+-- 
+2.43.0
+
